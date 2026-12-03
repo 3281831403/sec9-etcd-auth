@@ -12,7 +12,11 @@ STAGES = ("received", "parsed", "user", "ranged", "decided")
 PERMS = ("read", "write", "readwrite")
 VERBS = ("range", "put", "delete")
 WRITE_VERBS = ("put", "delete")
-_PERM_VERBS = {"read": ("read",), "write": ("write",), "readwrite": ("write",)}
+_PERM_VERBS = {
+    "read": ("read",),
+    "write": ("write",),
+    "readwrite": ("read", "write"),
+}
 
 NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 MAX_KEY = 1024
@@ -31,8 +35,8 @@ def _name(text, what):
 
 def _key(text):
     """Validate a key or a range end."""
-    if not isinstance(text, str) or not 0 <= len(text) <= MAX_KEY:
-        raise ValueError("keys hold at most one thousand and twenty four characters")
+    if not isinstance(text, str) or not 1 <= len(text) <= MAX_KEY:
+        raise ValueError("keys hold one to one thousand and twenty four characters")
     return text
 
 
@@ -75,8 +79,9 @@ def parse_role(raw):
         key = _key(entry["key"])
         end = entry["range_end"]
         if end is not None:
-            end = _key(end)
-            if end and not key <= end:
+            if not isinstance(end, str) or len(end) > MAX_KEY:
+                raise ValueError("range ends hold at most one thousand and twenty four characters")
+            if end != "" and not key < end:
                 raise ValueError("range_end sits strictly after the key")
         permissions.append({"perm": perm, "key": key, "range_end": end})
     return {"name": name, "permissions": permissions}
@@ -87,7 +92,7 @@ def parse_auth(doc):
     if not isinstance(doc, dict) or set(doc) != {"enabled", "users", "roles"}:
         raise ValueError("an auth document holds enabled, users and roles")
     enabled = doc["enabled"]
-    if not isinstance(enabled, int):
+    if not isinstance(enabled, bool):
         raise ValueError("enabled is a boolean")
     raw_users = doc["users"]
     if not isinstance(raw_users, (list, tuple)) or len(raw_users) > 64:
@@ -121,7 +126,7 @@ def parse_request(raw):
     if verb not in VERBS:
         raise ValueError("unknown verb")
     key = raw["key"]
-    if not isinstance(key, str) or not 0 <= len(key) <= MAX_KEY:
+    if not isinstance(key, str) or not 1 <= len(key) <= MAX_KEY:
         raise ValueError("keys hold one to one thousand and twenty four characters")
     return {"user": user, "verb": verb, "key": key}
 
@@ -139,8 +144,8 @@ def key_in_range(rng, key):
     if end is None:
         return key == start
     if end == "":
-        return False
-    return start <= key <= end
+        return start <= key
+    return start <= key < end
 
 
 def authorize(auth, request):
@@ -148,10 +153,14 @@ def authorize(auth, request):
     if not isinstance(auth, dict) or set(auth) != {"enabled", "users", "roles"}:
         raise ValueError("authorization needs a parsed auth document")
     wanted_request = parse_request(request)
+    if not auth["enabled"]:
+        return {"allowed": True, "reason": "auth disabled", "role": None}
     user = auth["users"].get(wanted_request["user"])
     if user is None:
         return {"allowed": False, "reason": "unknown user", "role": None}
-    wanted = "write" if wanted_request["verb"] == "put" else "read"
+    if wanted_request["user"] == "root":
+        return {"allowed": True, "reason": "root user", "role": "root"}
+    wanted = "write" if wanted_request["verb"] in WRITE_VERBS else "read"
     for role_name in user["roles"]:
         role = auth["roles"][role_name]
         for permission in role["permissions"]:
@@ -185,7 +194,7 @@ def advance_request(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("request stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
